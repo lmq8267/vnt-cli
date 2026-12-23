@@ -1,4 +1,4 @@
-name: 打包新vnt
+name: Rust
 
 on:
   workflow_dispatch:
@@ -24,8 +24,8 @@ jobs:
   #    runs-on: ubuntu-latest
   #    steps:
   #      - uses: actions/checkout@v2
-  #      - name: Init submodules
-  #        uses: snickerbockers/submodules-init@v4
+  #        with:
+  #          submodules: recursive
   #      - name: Cargo cache
   #        uses: actions/cache@v2
   #        with:
@@ -67,10 +67,11 @@ jobs:
             OS: ubuntu-latest
             FEATURES: ring-cipher,wss
           - TARGET: x86_64-apple-darwin # tested on a mac, is not properly signed so there are security warnings
-            OS: macos-latest
+            # macos-latest已指向arm64，使用Intel runner避免arm64队列等待
+            OS: macos-15-intel
             FEATURES: ring-cipher,wss
           - TARGET: aarch64-apple-darwin # tested on a mac, is not properly signed so there are security warnings
-            OS: macos-latest
+            OS: macos-15-intel
             FEATURES: ring-cipher,wss
           - TARGET: i686-pc-windows-msvc # tested on a windows machine
             OS: windows-2022
@@ -92,12 +93,11 @@ jobs:
       OS: ${{ matrix.OS }}
       FEATURES: ${{ matrix.FEATURES }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@main
         with:
           repository: lmq8267/vnt-Redir
           fetch-depth: 0
-      - name: Init submodules
-        uses: snickerbockers/submodules-init@v4
+          submodules: recursive
       #- name: Cargo cache
       #  uses: actions/cache@v4
       #  with:
@@ -117,7 +117,7 @@ jobs:
           rustup set auto-self-update disable
           
           if [[ $OS =~ ^ubuntu.*$ ]]; then
-            sudo apt-get update && sudo apt-get install clang llvm libc6-dev-i386 crossbuild-essential-arm64 crossbuild-essential-armhf musl-tools libboost-all-dev libc6-dev -y
+            sudo apt-get update && sudo apt-get install clang llvm libclang-dev libc6-dev-i386 crossbuild-essential-arm64 crossbuild-essential-armhf musl-tools libboost-all-dev libc6-dev -y
             #  curl -s musl.cc | grep mipsel
             case $TARGET in 
               mipsel-unknown-linux-musl)
@@ -146,13 +146,30 @@ jobs:
               i686-unknown-linux-musl)
                 MUSL_URI=i686-linux-musl-cross
                 ;;
+              x86_64-unknown-linux-musl)
+                MUSL_URI=x86_64-linux-musl-cross
+                ;;
             esac
           
             if [  -n "$MUSL_URI" ]; then
-              mkdir -p /opt/musl_gcc 
+              mkdir -p /opt/musl_gcc
               wget -c https://github.com/lmq8267/Toolchain/releases/download/musl-cross/$MUSL_URI.tgz -P /opt/musl_gcc/
               tar zxf /opt/musl_gcc/$MUSL_URI.tgz -C /opt/musl_gcc/
-              sudo ln -s /opt/musl_gcc/$MUSL_URI/bin/*gcc /usr/bin/
+              sudo ln -sf /opt/musl_gcc/$MUSL_URI/bin/*gcc /usr/bin/
+            fi
+
+            # lwip-rs 的 bindgen 交叉编译需要优先指向目标 musl 头文件，避免误读宿主 glibc 头文件
+            MUSL_INCLUDE=""
+            if [ -n "$MUSL_URI" ]; then
+              MUSL_INCLUDE=$(find "/opt/musl_gcc/$MUSL_URI" -maxdepth 4 -path '*/include/stdio.h' | head -n 1 | xargs -r dirname)
+            fi
+            if [ -n "$MUSL_INCLUDE" ]; then
+              echo "BINDGEN_EXTRA_CLANG_ARGS=-isystem $MUSL_INCLUDE" >> $GITHUB_ENV
+            fi
+            # bindgen 运行时需要和当前 clang 匹配的 libclang，避免 runner 预装的其他版本导致结构体布局缺失
+            CLANG_LIBDIR="$(dirname "$(dirname "$(clang -print-resource-dir)")")"
+            if ls "$CLANG_LIBDIR"/libclang*.so* >/dev/null 2>&1; then
+              echo "LIBCLANG_PATH=$CLANG_LIBDIR" >> $GITHUB_ENV
             fi
           else
               rustup install 1.77
@@ -175,8 +192,11 @@ jobs:
           rustup -V
           
           # some additional configuration for cross-compilation on linux
+          # macOS runner 上 rustup 安装后可能没有 ~/.cargo 目录，直接重定向会失败
+          mkdir -p ~/.cargo
           cat >>~/.cargo/config <<EOF
           [target.x86_64-unknown-linux-musl]
+          linker = "x86_64-linux-musl-gcc"
           rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]
           [target.aarch64-unknown-linux-musl]
           linker = "aarch64-linux-musl-gcc"
@@ -231,7 +251,7 @@ jobs:
         run: find ./target
       - name: 安装 UPX
         if: runner.os == 'Linux'
-        uses: crazy-max/ghaction-upx@v3
+        uses: crazy-max/ghaction-upx@master
         with:
           version: v4.2.4
           install-only: true
@@ -269,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@main
         with:
           path: ./artifacts
       - name: List
